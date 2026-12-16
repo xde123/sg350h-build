@@ -1,0 +1,259 @@
+name: build-sg350h-latest-cn-nat1-usb
+
+on:
+  workflow_dispatch:
+    inputs:
+      zwrt_ref:
+        description: '上游分支或完整 40 位 SHA：next(默认) / master / 1c5bb77f76ccfa443f6427ba4f8a7af103677d03'
+        required: true
+        default: 'next'
+      extra_packages:
+        description: '额外包，逗号或分号分隔，可留空'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sg350h-build
+  cancel-in-progress: true
+
+env:
+  TZ: Asia/Shanghai
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      UPSTREAM_REPO: https://github.com/fxfall/ZWRT.git
+      CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_SLOPPINESS: file_macro,locale,time_macros
+      CCACHE_MAXSIZE: 4G
+
+    steps:
+      - name: 1. 拉取上游代码
+        run: |
+          set -e
+          REF="${{ inputs.zwrt_ref }}"
+          if [[ "$REF" =~ ^[0-9a-fA-F]{40}$ ]]; then
+            echo ">>> 固定 SHA：$REF"
+            git init -q openwrt
+            git -C openwrt remote add origin "$UPSTREAM_REPO"
+            git -C openwrt fetch --depth=1 origin "$REF"
+            git -C openwrt checkout -q FETCH_HEAD
+          else
+            echo ">>> 上游分支：$REF"
+            git clone --depth=1 -b "$REF" "$UPSTREAM_REPO" openwrt
+          fi
+          git -C openwrt log -1 --format='本次编译提交: %H %ad %s' --date=iso
+          echo "ZWRT_SHA=$(git -C openwrt rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: 2. 校验机型定义
+        run: |
+          set -e
+          MK=openwrt/target/linux/zte/image/pon-onus.mk
+          [ -f "$MK" ] || { echo "::error::找不到 $MK"; exit 1; }
+          if grep -q '^define Device/star_sg350h$' "$MK"; then
+            echo "OK 机型存在：star_sg350h"
+          else
+            echo "::error::源码里没有 star_sg350h，可用机型："; grep -oP 'define Device/\K\S+' "$MK" | sed 's/^/  - /'; exit 1
+          fi
+
+      - name: 3. 释放磁盘
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: 4. 安装编译依赖
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk \
+            gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano ninja-build p7zip \
+            p7zip-full patch pkgconf python3 python3-pip python3-ply python3-docutils \
+            python3-pyelftools qemu-utils re2c rsync scons squashfs-tools subversion swig \
+            texinfo time uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          which gcc make dtc python3 ccache
+
+      - name: 5. 恢复 ccache / dl 缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: zwrt-${{ github.run_id }}
+          restore-keys: |
+            zwrt-
+
+      - name: 6. feeds 更新安装
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 7. 生成 .config（中文 + NAT1 + USB）
+        working-directory: openwrt
+        env:
+          EXTRA_PKGS: ${{ inputs.extra_packages }}
+        run: |
+          set -e
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y
+          CONFIG_TARGET_MULTI_PROFILE=n
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y
+          CONFIG_PACKAGE_luci-app-firewall=y
+          CONFIG_PACKAGE_kmod-nft-fullcone=y
+          CONFIG_PACKAGE_dnsmasq-full=y
+          CONFIG_PACKAGE_dnsmasq_full_nftset=y
+          CONFIG_PACKAGE_dnsmasq_full_dhcpv6=y
+          CONFIG_PACKAGE_luci-app-zte-pon=y
+          CONFIG_PACKAGE_zte-pon-tools=y
+          CONFIG_PACKAGE_luci-app-zte-sqm=y
+          CONFIG_PACKAGE_npu-qos=y
+          CONFIG_PACKAGE_sqm-npu-policy=y
+          CONFIG_PACKAGE_zte-core=y
+          CONFIG_PACKAGE_kmod-usb-storage=y
+          CONFIG_PACKAGE_kmod-usb-storage-uas=y
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_kmod-fs-vfat=y
+          CONFIG_PACKAGE_kmod-fs-ntfs3=y
+          CONFIG_PACKAGE_kmod-nls-cp437=y
+          CONFIG_PACKAGE_kmod-nls-utf8=y
+          CONFIG_PACKAGE_block-mount=y
+          CONFIG_PACKAGE_usbutils=y
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_nano=y
+          CONFIG_PACKAGE_tcpdump=y
+          EOF
+
+          printf '%s\n' "$EXTRA_PKGS" | tr ',;' '\n\n' | tr -d ' \r\t' | sed '/^$/d' > /tmp/extra.list
+          echo "额外包：$( [ -s /tmp/extra.list ] && tr '\n' ' ' < /tmp/extra.list || echo '无' )"
+          while read -r p; do
+            if [ -n "$p" ]; then echo "CONFIG_PACKAGE_${p}=y" >> .config; fi
+          done < /tmp/extra.list
+          make defconfig
+
+      - name: 8. 校验配置并补齐 USB 主机驱动
+        working-directory: openwrt
+        run: |
+          set -e
+          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_star_sg350h=y$' .config \
+            || { echo "::error::机型配置未生效"; exit 1; }
+          echo "OK 机型：star_sg350h"
+
+          MISS=""
+          for p in luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn luci-i18n-package-manager-zh-cn \
+                   kmod-nft-fullcone dnsmasq-full kmod-usb-storage block-mount; do
+            grep -qE "^CONFIG_PACKAGE_${p}=[ym]$" .config || MISS="$MISS $p"
+          done
+          [ -z "$MISS" ] || { echo "::error::必需包未选中:$MISS"; exit 1; }
+          echo "OK 必需包全部选中"
+
+          KCFG=$(ls target/linux/zte/zx279133/config-7.* 2>/dev/null | head -n1 || true)
+          if [ -n "$KCFG" ] && grep -qE '^CONFIG_USB_XHCI_HCD=[ym]' "$KCFG"; then
+            echo "OK xHCI 已由内核提供：$(grep -E '^CONFIG_USB_XHCI_HCD=' "$KCFG")"
+          else
+            echo ">>> 内核未见 xHCI，追加 kmod-usb3 / kmod-usb2"
+            printf '%s\n' 'CONFIG_PACKAGE_kmod-usb3=y' 'CONFIG_PACKAGE_kmod-usb2=y' >> .config
+            make defconfig
+            grep -q '^CONFIG_PACKAGE_kmod-usb3=y$' .config \
+              || { echo "::error::USB 主机驱动仍未启用"; exit 1; }
+            echo "OK USB 由 kmod-usb3 提供"
+          fi
+
+          echo "=== 关键配置 ==="
+          grep -E '^CONFIG_(TARGET_zte_zx279133_DEVICE_star_sg350h|PACKAGE_kmod-nft-fullcone|PACKAGE_dnsmasq-full|PACKAGE_luci-i18n-base-zh-cn|PACKAGE_kmod-usb3|TARGET_ROOTFS_INITRAMFS|DEVEL|CCACHE)=' .config || true
+
+          while read -r p; do
+            if [ -n "$p" ]; then
+              if grep -qE "^CONFIG_PACKAGE_${p}=[ym]$" .config; then
+                echo "OK 额外包 $p"
+              else
+                echo "::warning::额外包未生效：$p"
+              fi
+            fi
+          done < /tmp/extra.list
+
+      - name: 9. 下载源码包
+        working-directory: openwrt
+        run: |
+          make download -j"$(nproc)" || make download -j1 V=s
+          find dl -size -1024c -exec rm -f {} \;
+          du -sh dl
+
+      - name: 10. 编译固件
+        working-directory: openwrt
+        run: |
+          ccache -z || true
+          make -j"$(nproc)" || { echo "::warning::并行编译失败，回退单线程"; make -j1 V=s; }
+          ccache -s || true
+
+      - name: 11. 收集并校验产物
+        run: |
+          set -e
+          D=openwrt/bin/targets/zte/zx279133
+          [ -d "$D" ] || { echo "::error::产物目录不存在：$D"; exit 1; }
+          mkdir -p out
+          find "$D" -maxdepth 1 -type f -exec cp -v {} out/ \;
+          echo "=== 产物列表 ==="
+          ls -lh out/
+
+          ls out/*sysupgrade* >/dev/null 2>&1 || { echo "::error::缺少 sysupgrade 固件"; exit 1; }
+          ls out/sha256sums >/dev/null 2>&1 || { echo "::error::缺少 sha256sums"; exit 1; }
+          ls out/*.manifest >/dev/null 2>&1 || { echo "::error::缺少 .manifest"; exit 1; }
+          ls out/*initramfs* >/dev/null 2>&1 && echo "OK initramfs 已生成" || echo "::warning::未生成 initramfs 镜像"
+
+          IMG=$(ls out/*sysupgrade* | head -n1)
+          SZ=$(stat -c%s "$IMG")
+          echo "sysupgrade：$IMG ($SZ 字节)"
+          [ "$SZ" -gt 8000000 ] || { echo "::error::固件体积异常"; exit 1; }
+
+          MAN=$(ls out/*.manifest | head -n1)
+          for p in kmod-nft-fullcone dnsmasq-full luci-i18n-base-zh-cn; do
+            grep -q "^${p}[[:space:]]" "$MAN" || { echo "::error::清单缺包：$p"; exit 1; }
+          done
+          echo "=== 清单里的 kernel 行 ==="
+          grep '^kernel[[:space:]]' "$MAN" || true
+
+          cd out
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: 12. 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: sg350h-${{ github.run_number }}
+          path: out/*
+          retention-days: 15
+          if-no-files-found: error
+
+      - name: 13. 摘要
+        if: always()
+        run: |
+          {
+            echo "## SG350H 构建结果"
+            echo ""
+            echo "- 请求引用：\`${{ inputs.zwrt_ref }}\`"
+            echo "- 实际提交：\`${ZWRT_SHA:-未知}\`"
+            echo "- 固件：$(ls out/*sysupgrade* 2>/dev/null | head -n1 || echo '未生成')"
+            echo ""
+            echo '```'
+            (cd out 2>/dev/null && sha256sum *sysupgrade* 2>/dev/null) || echo "无产物"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
