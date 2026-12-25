@@ -1,0 +1,513 @@
+name: Build cmdc_hx5-fm1pro (CN + NAT1 + USB + adblock-fast, no WiFi, sysupgrade + initramfs ITB)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zwrt_ref:
+        description: 'ZWRT 上游 ref（next / master / 完整 40 位 commit SHA）'
+        required: false
+        default: 'next'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-cmdc-hx5-fm1pro
+  cancel-in-progress: false
+
+env:
+  ZWRT_REPO: https://github.com/fxfall/ZWRT.git
+  ZWRT_REF: ${{ inputs.zwrt_ref }}
+  CCACHE_DIR: ${{ github.workspace }}/openwrt/.ccache
+  CCACHE_MAXSIZE: 5G
+  CCACHE_COMPRESS: "true"
+
+jobs:
+  build:
+    name: Build cmdc_hx5-fm1pro
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - name: Checkout build repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo apt-get clean
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang flex bison g++ gcc-multilib g++-multilib \
+            gawk gettext git libncurses-dev libssl-dev libelf-dev \
+            python3 python3-setuptools python3-yaml python3-pyelftools \
+            rsync swig unzip zlib1g-dev file wget ccache \
+            xz-utils bzip2 zstd patch diffstat
+          sudo apt-get clean
+          ccache --version
+
+      - name: Fetch ZWRT (${{ inputs.zwrt_ref || 'next' }})
+        id: src
+        run: |
+          set -euo pipefail
+          if [ -z "${ZWRT_REF:-}" ]; then
+            ZWRT_REF=next
+          fi
+          rm -rf openwrt
+          git init -q openwrt
+          cd openwrt
+          git remote add origin "$ZWRT_REPO"
+          if ! git fetch --depth 1 origin "$ZWRT_REF"; then
+            echo "::warning::浅抓取 $ZWRT_REF 失败，尝试完整抓取"
+            git fetch origin "$ZWRT_REF"
+          fi
+          git checkout -q --detach FETCH_HEAD
+          COMMIT="$(git rev-parse HEAD)"
+          SHORT="${COMMIT:0:8}"
+          echo "ref=${ZWRT_REF} resolved=${COMMIT}"
+          mkdir -p .ccache dl
+          {
+            echo "commit=${COMMIT}"
+            echo "short=${SHORT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Validate cmdc_hx5-fm1pro device definition
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          BOARD=target/linux/zte/image/boards/community/cmdc_hx5-fm1pro.mk
+          if [ ! -f "$BOARD" ]; then
+            echo "::error::$BOARD 不存在；ref ${ZWRT_REF} 可能早于 12-19 或不含该机型（该机型只在 next 分支）"
+            exit 1
+          fi
+          grep -q 'Device/cmdc_hx5-fm1pro' "$BOARD"
+          grep -q 'TARGET_DEVICES += cmdc_hx5-fm1pro' "$BOARD"
+          if ! grep -qE 'Syzygy|M6\.17' "$BOARD"; then
+            echo "::warning::板级定义未出现 Syzygy/M6.17 字样，请人工核对分区布局"
+          fi
+          echo "机型定义检查通过："
+          grep -nE 'Device/|TARGET_DEVICES|DEVICE_PACKAGES|Syzygy|M6\.17' "$BOARD"
+
+      - name: Patch device package lists (strip WiFi + default dnsmasq)
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+
+          # 1) 去掉 cmdc 板级 profile 注入的 WiFi/Mesh DEVICE_PACKAGES
+          p = pathlib.Path('target/linux/zte/image/boards/community/cmdc_hx5-fm1pro.mk')
+          lines = p.read_text().splitlines(keepends=True)
+          out = []
+          removed = 0
+          i = 0
+          while i < len(lines):
+              if lines[i].lstrip().startswith('DEVICE_PACKAGES +='):
+                  removed += 1
+                  cont = lines[i].rstrip().endswith('\\')
+                  i += 1
+                  while cont and i < len(lines):
+                      cont = lines[i].rstrip().endswith('\\')
+                      i += 1
+                  continue
+              out.append(lines[i])
+              i += 1
+          assert removed == 1, f'期望恰好 1 个 DEVICE_PACKAGES 块，实际 {removed} 个（板级定义可能已变更）'
+          new = ''.join(out)
+          for bad in ('kmod-mt7915e', 'kmod-mt7916-firmware', 'wpad-openssl', 'zte-wlan-caldata', 'ZTE_WIFI_MESH_PACKAGES'):
+              assert bad not in new, f'WiFi 相关项残留: {bad}'
+          p.write_text(new)
+          print('已移除 cmdc_hx5-fm1pro 的 WiFi DEVICE_PACKAGES 注入')
+
+          # 2) 公共包列表里硬编码了 dnsmasq-full，改为默认 dnsmasq
+          q = pathlib.Path('target/linux/zte/image/pon-onus.mk')
+          s = q.read_text()
+          assert s.count('dnsmasq-full') == 1, 'pon-onus.mk 中 dnsmasq-full 出现次数不为 1，板级定义可能已变更'
+          s = s.replace('dnsmasq-full', 'dnsmasq')
+          q.write_text(s)
+          print('已将 ZTE_ONU_COMMON_PACKAGES 中的 dnsmasq-full 改为默认 dnsmasq')
+          PY
+          grep -n 'dnsmasq' target/linux/zte/image/pon-onus.mk
+          git diff -- target/linux/zte/image/boards/community/cmdc_hx5-fm1pro.mk target/linux/zte/image/pon-onus.mk || true
+
+      - name: Restore ccache and download cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            openwrt/.ccache
+            openwrt/dl
+          key: zwrt-cmdc-${{ steps.src.outputs.commit }}
+          restore-keys: |
+            zwrt-cmdc-
+
+      - name: Update and install feeds
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Write build config
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          cat > .config <<'EOF'
+          # ===== 目标设备（cmdc_hx5-fm1pro 仅在 next）=====
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_cmdc_hx5-fm1pro=y
+          CONFIG_TARGET_BOARD="zte"
+          CONFIG_TARGET_SUBTARGET="zx279133"
+          CONFIG_DEVEL=y
+          CONFIG_CCACHE=y
+
+          # 生成内存固件（FIT initramfs，输出 .itb）
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+
+          # ===== LuCI / 中文 =====
+          CONFIG_PACKAGE_luci=y
+          CONFIG_LUCI_LANG_zh_Hans=y
+          CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y
+          CONFIG_PACKAGE_luci-i18n-adblock-fast-zh-cn=y
+
+          # ===== NAT1 全锥形 ====
+          CONFIG_PACKAGE_kmod-nft-fullcone=y
+          CONFIG_PACKAGE_firewall4=y
+
+          # ===== DNS/DHCP：默认 dnsmasq（不用 dnsmasq-full）=====
+          CONFIG_PACKAGE_dnsmasq=y
+          # CONFIG_PACKAGE_dnsmasq-full is not set
+          # CONFIG_PACKAGE_dnsmasq-dhcpv6 is not set
+
+          # ===== adblock-fast 及全部运行时依赖 =====
+          CONFIG_PACKAGE_adblock-fast=y
+          CONFIG_PACKAGE_luci-app-adblock-fast=y
+          CONFIG_PACKAGE_curl=y
+          CONFIG_PACKAGE_resolveip=y
+          CONFIG_PACKAGE_ucode=y
+          CONFIG_PACKAGE_ucode-mod-fs=y
+          CONFIG_PACKAGE_ucode-mod-uci=y
+          CONFIG_PACKAGE_ucode-mod-ubus=y
+          CONFIG_PACKAGE_ucode-mod-uloop=y
+          CONFIG_PACKAGE_rpcd-mod-ucode=y
+          # 上游条件依赖 !BUSYBOX_DEFAULT_XXX:xxx，这里显式补齐 4 个
+          CONFIG_PACKAGE_gawk=y
+          CONFIG_PACKAGE_coreutils-sort=y
+          CONFIG_PACKAGE_grep=y
+          CONFIG_PACKAGE_sed=y
+
+          # ===== USB 主机 / 存储 / 文件系统 =====
+          CONFIG_PACKAGE_kmod-usb3=y
+          CONFIG_PACKAGE_kmod-usb2=y
+          CONFIG_PACKAGE_kmod-usb-storage=y
+          CONFIG_PACKAGE_kmod-usb-storage-uas=y
+          CONFIG_PACKAGE_kmod-usb-storage-extras=y
+          CONFIG_PACKAGE_kmod-fs-ext4=y
+          CONFIG_PACKAGE_kmod-fs-f2fs=y
+          CONFIG_PACKAGE_kmod-fs-vfat=y
+          CONFIG_PACKAGE_kmod-fs-exfat=y
+          CONFIG_PACKAGE_kmod-fs-ntfs3=y
+          CONFIG_PACKAGE_kmod-nls-cp437=y
+          CONFIG_PACKAGE_kmod-nls-iso8859-1=y
+          CONFIG_PACKAGE_kmod-nls-utf8=y
+          CONFIG_PACKAGE_block-mount=y
+          CONFIG_PACKAGE_usbutils=y
+          CONFIG_PACKAGE_e2fsprogs=y
+          CONFIG_PACKAGE_f2fs-tools=y
+          CONFIG_PACKAGE_exfatprogs=y
+          CONFIG_PACKAGE_dosfstools=y
+
+          # ===== 常用诊断工具 =====
+          CONFIG_PACKAGE_htop=y
+          CONFIG_PACKAGE_nano=y
+          CONFIG_PACKAGE_tcpdump=y
+
+          # ===== 关闭 WiFi / Mesh 栈（保留 iwinfo 不动）=====
+          # CONFIG_PACKAGE_kmod-mt7915e is not set
+          # CONFIG_PACKAGE_kmod-mt7916-firmware is not set
+          # CONFIG_PACKAGE_kmod-mt76 is not set
+          # CONFIG_PACKAGE_kmod-mt76-core is not set
+          # CONFIG_PACKAGE_kmod-mac80211 is not set
+          # CONFIG_PACKAGE_kmod-cfg80211 is not set
+          # CONFIG_PACKAGE_iw is not set
+          # CONFIG_PACKAGE_iw-full is not set
+          # CONFIG_PACKAGE_wpad-openssl is not set
+          # CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+          # CONFIG_PACKAGE_wpad-mbedtls is not set
+          # CONFIG_PACKAGE_wpad-basic-wolfssl is not set
+          # CONFIG_PACKAGE_wpad-mesh-openssl is not set
+          # CONFIG_PACKAGE_hostapd is not set
+          # CONFIG_PACKAGE_hostapd-common is not set
+          # CONFIG_PACKAGE_wifi-scripts is not set
+          # CONFIG_PACKAGE_zte-wlan-caldata is not set
+          # CONFIG_PACKAGE_prplmesh is not set
+          # CONFIG_PACKAGE_prplmesh-helper is not set
+          # CONFIG_PACKAGE_wireless-regdb is not set
+          EOF
+
+      - name: Defconfig and verify config (validation layer 1)
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          make defconfig
+          cp .config /tmp/config.resolved
+
+          MUST_SYMS=(
+            CONFIG_TARGET_zte_zx279133_DEVICE_cmdc_hx5-fm1pro=y
+            CONFIG_TARGET_ROOTFS_INITRAMFS=y
+            CONFIG_PACKAGE_luci-app-adblock-fast=y
+            CONFIG_PACKAGE_adblock-fast=y
+            CONFIG_PACKAGE_curl=y
+            CONFIG_PACKAGE_resolveip=y
+            CONFIG_PACKAGE_ucode=y
+            CONFIG_PACKAGE_ucode-mod-fs=y
+            CONFIG_PACKAGE_ucode-mod-uci=y
+            CONFIG_PACKAGE_ucode-mod-ubus=y
+            CONFIG_PACKAGE_ucode-mod-uloop=y
+            CONFIG_PACKAGE_rpcd-mod-ucode=y
+            CONFIG_PACKAGE_gawk=y
+            CONFIG_PACKAGE_coreutils-sort=y
+            CONFIG_PACKAGE_grep=y
+            CONFIG_PACKAGE_sed=y
+            CONFIG_PACKAGE_dnsmasq=y
+            CONFIG_PACKAGE_kmod-nft-fullcone=y
+            CONFIG_PACKAGE_kmod-usb3=y
+            CONFIG_PACKAGE_kmod-usb-storage=y
+            CONFIG_PACKAGE_block-mount=y
+            CONFIG_PACKAGE_luci-i18n-base-zh-cn=y
+            CONFIG_PACKAGE_luci-i18n-firewall-zh-cn=y
+            CONFIG_PACKAGE_luci-i18n-package-manager-zh-cn=y
+            CONFIG_PACKAGE_htop=y
+            CONFIG_PACKAGE_nano=y
+            CONFIG_PACKAGE_tcpdump=y
+          )
+          FAIL=0
+          for sym in "${MUST_SYMS[@]}"; do
+            if ! grep -Fxq "$sym" /tmp/config.resolved; then
+              echo "::error::.config 缺少必需项: $sym"
+              FAIL=1
+            fi
+          done
+
+          if grep -Eq '^CONFIG_PACKAGE_dnsmasq-full=y$|^CONFIG_PACKAGE_dnsmasq-dhcpv6=y$' /tmp/config.resolved; then
+            echo "::error::不应选中 dnsmasq-full / dnsmasq-dhcpv6（本次使用默认 dnsmasq）"
+            grep -E '^CONFIG_PACKAGE_dnsmasq' /tmp/config.resolved
+            FAIL=1
+          fi
+
+          if ! grep -Fxq 'CONFIG_PACKAGE_luci-i18n-adblock-fast-zh-cn=y' /tmp/config.resolved; then
+            echo "::warning::未选中 luci-i18n-adblock-fast-zh-cn（该分支可能暂无此翻译包），不阻断构建"
+          fi
+
+          WIFI_RE='^CONFIG_PACKAGE_(iw|iw-full|wpad|wpad-.*|hostapd|hostapd-.*|kmod-mt7.*|kmod-mt76.*|kmod-mac80211|kmod-cfg80211|prplmesh|prplmesh-helper|wireless-regdb|zte-wlan-caldata|wifi-scripts)=y$'
+          if grep -Eq "$WIFI_RE" /tmp/config.resolved; then
+            echo "::error::.config 中仍有 WiFi 包被选中："
+            grep -E "$WIFI_RE" /tmp/config.resolved
+            FAIL=1
+          fi
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error::配置校验失败，终止构建（未进入编译）"
+            grep -E 'CONFIG_(TARGET_ROOTFS_INITRAMFS|PACKAGE_(dnsmasq|gawk|coreutils-sort|grep|sed|adblock|wpad|kmod-mt))' /tmp/config.resolved || true
+            exit 1
+          fi
+          echo "配置校验通过：initramfs(.itb) 已启用，默认 dnsmasq 已选中，dnsmasq-full 未选中，gawk/coreutils-sort/grep/sed 已选中"
+
+      - name: "Build firmware (validation layer 2)"
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
+          echo "构建完成，日志尾部："
+          tail -n 20 build.log
+
+      - name: "Validate artifacts and manifest (validation layers 3 & 4)"
+        id: image
+        working-directory: openwrt
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          # ---- sysupgrade 镜像 ----
+          mapfile -t IMAGES < <(find bin/targets -type f -name '*cmdc_hx5-fm1pro*sysupgrade*' \
+            ! -name '*.gz' ! -name '*.sha256' | sort)
+          if [ "${#IMAGES[@]}" -ne 1 ]; then
+            echo "::error::期望恰好 1 个 *cmdc_hx5-fm1pro*sysupgrade* 镜像，实际 ${#IMAGES[@]} 个"
+            printf '  %s\n' "${IMAGES[@]}" || true
+            find bin/targets -maxdepth 4 -type f -printf '  %p\n' || true
+            exit 1
+          fi
+          IMG="${IMAGES[0]}"
+          OUT_DIR="$(dirname "$IMG")"
+
+          # ---- initramfs 内存固件（FIT .itb）----
+          mapfile -t ITBS < <(find bin/targets -type f -name '*cmdc_hx5-fm1pro*initramfs*.itb' | sort)
+          if [ "${#ITBS[@]}" -ne 1 ]; then
+            echo "::error::期望恰好 1 个 *cmdc_hx5-fm1pro*initramfs*.itb，实际 ${#ITBS[@]} 个"
+            printf '  %s\n' "${ITBS[@]}" || true
+            find bin/targets -maxdepth 4 -type f -printf '  %p\n' || true
+            exit 1
+          fi
+          ITB="${ITBS[0]}"
+
+          ITB_MAGIC="$(od -An -tx1 -N4 "$ITB" | tr -d ' \n')"
+          if [ "$ITB_MAGIC" != "d00dfeed" ]; then
+            echo "::error::ITB 不是合法 FIT/FDT 镜像（魔数 $ITB_MAGIC，应为 d00dfeed）"
+            exit 1
+          fi
+          ITB_SIZE="$(stat -c%s "$ITB")"
+          if [ "$ITB_SIZE" -le 4194304 ]; then
+            echo "::error::initramfs ITB 体积异常（$ITB_SIZE 字节，应 > 4 MiB）"
+            exit 1
+          fi
+
+          MANIFEST="$(find "$OUT_DIR" -maxdepth 1 -type f -name '*cmdc_hx5-fm1pro*.manifest' | head -n 1 || true)"
+          if [ -z "$MANIFEST" ]; then
+            MANIFEST="$(find "$OUT_DIR" -maxdepth 1 -type f -name '*.manifest' | head -n 1 || true)"
+          fi
+          [ -n "$MANIFEST" ] || { echo "::error::找不到 .manifest 文件"; exit 1; }
+
+          SHA256SUMS="$OUT_DIR/sha256sums"
+          [ -f "$SHA256SUMS" ] || { echo "::error::找不到 sha256sums 文件"; exit 1; }
+
+          SIZE="$(stat -c%s "$IMG")"
+          if [ "$SIZE" -le 8388608 ]; then
+            echo "::error::sysupgrade 镜像体积异常（$SIZE 字节，应 > 8 MiB）"
+            exit 1
+          fi
+          if ! grep -Fq "$(basename "$IMG")" "$SHA256SUMS"; then
+            echo "::error::sha256sums 中未包含镜像 $(basename "$IMG")"
+            exit 1
+          fi
+          if ! grep -Fq "$(basename "$ITB")" "$SHA256SUMS"; then
+            echo "::warning::sha256sums 中未列出 ITB（单独计算 SHA256 并写入 IMAGE.sha256）"
+          fi
+
+          awk '{print $1}' "$MANIFEST" | sort -u > /tmp/manifest-pkgs.txt
+          PKG_COUNT="$(wc -l < /tmp/manifest-pkgs.txt)"
+
+          REQUIRED_PKGS=(
+            dnsmasq
+            luci-base luci-app-adblock-fast adblock-fast
+            curl resolveip ucode
+            ucode-mod-fs ucode-mod-uci ucode-mod-ubus ucode-mod-uloop rpcd-mod-ucode
+            gawk coreutils-sort grep sed
+            kmod-nft-fullcone
+            kmod-usb3 kmod-usb-storage block-mount
+            luci-i18n-base-zh-cn luci-i18n-firewall-zh-cn luci-i18n-package-manager-zh-cn
+            htop nano tcpdump
+          )
+          FAIL=0
+          for p in "${REQUIRED_PKGS[@]}"; do
+            if ! grep -Fxq "$p" /tmp/manifest-pkgs.txt; then
+              echo "::error::镜像清单缺少必需包: $p"
+              FAIL=1
+            fi
+          done
+
+          WIFI_PKG_RE='^(iw|iw-full|wpad|wpad-.*|hostapd|hostapd-.*|kmod-mt7.*|kmod-mt76.*|kmod-mac80211|kmod-cfg80211|prplmesh|prplmesh-helper|wireless-regdb|zte-wlan-caldata|wifi-scripts)$'
+          if grep -Eq "$WIFI_PKG_RE" /tmp/manifest-pkgs.txt; then
+            echo "::error::镜像清单中仍含 WiFi 包："
+            grep -E "$WIFI_PKG_RE" /tmp/manifest-pkgs.txt
+            FAIL=1
+          fi
+
+          if grep -Fxq 'dnsmasq-full' /tmp/manifest-pkgs.txt; then
+            echo "::error::镜像清单不应含 dnsmasq-full"
+            FAIL=1
+          fi
+
+          if [ "$FAIL" -ne 0 ]; then
+            echo "::error::产物校验失败"
+            echo "--- dnsmasq / gawk / grep / sed / sort / adblock 相关条目 ---"
+            grep -E '^(dnsmasq|gawk|grep|sed|coreutils|adblock|luci-app-adblock|ucode|curl|resolveip|rpcd-mod-ucode)' "$MANIFEST" || true
+            exit 1
+          fi
+
+          IMG_SHA="$(sha256sum "$IMG" | awk '{print $1}')"
+          ITB_SHA="$(sha256sum "$ITB" | awk '{print $1}')"
+
+          rm -rf ../out
+          mkdir -p ../out
+          cp "$IMG" "$MANIFEST" "$SHA256SUMS" "$ITB" ../out/
+          cp /tmp/config.resolved ../out/config.resolved
+          IMG_NAME="$(basename "$IMG")"
+          ITB_NAME="$(basename "$ITB")"
+          {
+            echo "upstream_ref=${ZWRT_REF}"
+            echo "upstream_commit=${{ steps.src.outputs.commit }}"
+            echo "image=${IMG_NAME}"
+            echo "image_bytes=${SIZE}"
+            echo "image_sha256=${IMG_SHA}"
+            echo "initramfs_itb=${ITB_NAME}"
+            echo "initramfs_itb_bytes=${ITB_SIZE}"
+            echo "initramfs_itb_sha256=${ITB_SHA}"
+            echo "manifest_packages=${PKG_COUNT}"
+            echo "built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } > ../out/build-info.txt
+          ( cd ../out && sha256sum "$IMG_NAME" "$ITB_NAME" > IMAGE.sha256 )
+
+          {
+            echo "image_name=${IMG_NAME}"
+            echo "size_bytes=${SIZE}"
+            echo "size_mb=$((SIZE / 1048576))"
+            echo "sha256=${IMG_SHA}"
+            echo "itb_name=${ITB_NAME}"
+            echo "itb_size_mb=$((ITB_SIZE / 1048576))"
+            echo "itb_sha256=${ITB_SHA}"
+            echo "pkg_count=${PKG_COUNT}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "产物校验通过："
+          echo "  sysupgrade: $IMG_NAME（$((SIZE / 1048576)) MiB，$PKG_COUNT 个包），SHA256 $IMG_SHA"
+          echo "  initramfs : $ITB_NAME（$((ITB_SIZE / 1048576)) MiB，FIT 魔数 OK），SHA256 $ITB_SHA"
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cmdc_hx5-fm1pro-${{ steps.src.outputs.short }}-${{ github.run_number }}
+          path: out/
+          retention-days: 15
+          if-no-files-found: error
+
+      - name: Write job summary
+        if: success()
+        run: |
+          {
+            echo "## cmdc_hx5-fm1pro 构建完成"
+            echo ""
+            echo "- ZWRT ref: \`${ZWRT_REF}\`"
+            echo "- 解析 commit: \`${{ steps.src.outputs.commit }}\`"
+            echo "- sysupgrade: \`${{ steps.image.outputs.image_name }}\`（${{ steps.image.outputs.size_mb }} MiB）"
+            echo "  - SHA256: \`${{ steps.image.outputs.sha256 }}\`"
+            echo "- initramfs ITB（内存固件）: \`${{ steps.image.outputs.itb_name }}\`（${{ steps.image.outputs.itb_size_mb }} MiB）"
+            echo "  - SHA256: \`${{ steps.image.outputs.itb_sha256 }}\`"
+            echo "- 清单包数量: ${{ steps.image.outputs.pkg_count }}"
+            echo "- 组合: 中文 + NAT1(kmod-nft-fullcone) + USB 存储/文件系统 + adblock-fast"
+            echo "- DNS/DHCP: 默认 dnsmasq（已从板级公共包列表移除 dnsmasq-full）；adblock-fast 使用默认 dnsmasq.servers 方式"
+            echo "- adblock-fast 依赖: gawk / coreutils-sort / grep / sed 已入镜像"
+            echo "- WiFi 栈: 已从板级 DEVICE_PACKAGES 与 .config 双重移除，清单校验无残留"
+            echo ""
+            echo "> ⚠️ cmdc_hx5-fm1pro 为 Syzygy M6.17-OPEN 布局（12MiB kernel + 104MiB UBI + 125MiB rootfs_data），"
+            echo "> 与 zte_hx5_fm1pro（40MiB kernel + 193MiB UBI）分区不通用，严禁互刷。首次刷机请走 Syzygy Web Recovery 或确认当前为对应布局再 sysupgrade。"
+            echo "> ℹ️ ITB 是 FIT initramfs 内存固件，用于 RAM 启动/救援验证；运行期间配置不落盘，重启丢失。"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload build log and config on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-cmdc-hx5-fm1pro-${{ github.run_number }}
+          path: |
+            openwrt/build.log
+            openwrt/.config
+            /tmp/config.resolved
+          retention-days: 3
+          if-no-files-found: ignore
